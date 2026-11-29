@@ -1,18 +1,22 @@
 # -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_all
 
+webview_datas, webview_binaries, webview_hiddenimports = collect_all('webview')
+pystray_datas, pystray_binaries, pystray_hiddenimports = collect_all('pystray')
+pil_datas, pil_binaries, pil_hiddenimports = collect_all('PIL')
 
 a = Analysis(
     ['app.py'],
     pathex=[],
-    binaries=[],
+    binaries=webview_binaries + pystray_binaries + pil_binaries,
     datas=[
         ('index.html', '.'), 
         ('style.css', '.'), 
         ('script.js', '.'), 
         ('boltfire logo_main.svg', '.'),
         ('boltfire logo_main.ico', '.')
-    ],
-    hiddenimports=[],
+    ] + webview_datas + pystray_datas + pil_datas,
+    hiddenimports=webview_hiddenimports + pystray_hiddenimports + pil_hiddenimports + ['clr', 'pythonnet'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
