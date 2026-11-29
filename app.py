@@ -5,13 +5,12 @@ import subprocess
 import time
 import threading
 import ctypes
+from ctypes import wintypes
 import pystray
 import socket
 from PIL import Image, ImageDraw
 
 # --- SINGLE INSTANCE LOCK ---
-# Binds to a hidden local port. If a second BoltFire window tries to open, 
-# the port will already be in use and the duplicate app will instantly close itself.
 try:
     lock_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     lock_socket.bind(('127.0.0.1', 47123))
@@ -19,6 +18,59 @@ except socket.error:
     print("BoltFire is already running. Closing duplicate instance.")
     sys.exit(0)
 # ----------------------------
+
+# --- NATIVE WIN32 API SETUP (No PowerShell or taskkill needed) ---
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+
+PROCESS_TERMINATE = 0x0001
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+SW_MINIMIZE = 6
+
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+kernel32.TerminateProcess.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+
+EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+def get_visible_window_processes():
+    """Returns a list of (hwnd, pid, exe_name_lower) for all visible titled windows."""
+    results = []
+
+    def callback(hwnd, lParam):
+        if user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd) > 0:
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value:
+                h_proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+                if h_proc:
+                    try:
+                        buf = ctypes.create_unicode_buffer(512)
+                        size = wintypes.DWORD(512)
+                        if kernel32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(size)):
+                            exe_name = os.path.basename(buf.value).lower()
+                            results.append((hwnd, pid.value, exe_name))
+                    finally:
+                        kernel32.CloseHandle(h_proc)
+        return True
+
+    user32.EnumWindows(EnumWindowsProc(callback), 0)
+    return results
+# ---------------------------------------------------------------
 
 REG_PATH = r"SOFTWARE\BoltFire\Settings"
 
@@ -34,17 +86,16 @@ def create_tray_icon():
     if os.path.exists(icon_path):
         return Image.open(icon_path)
         
-    image = Image.new('RGB', (64, 64), color=(101, 163, 13)) # Fallback Green
+    image = Image.new('RGB', (64, 64), color=(101, 163, 13))
     draw = ImageDraw.Draw(image)
     draw.ellipse((16, 16, 48, 48), fill=(255, 255, 255))
     return image
 
 def start_system_tray(bridge):
     def on_click(icon, item):
-        bridge._window.show() # Unhide the webview window using the private attribute
-        icon.stop()          # Destroy the tray icon
+        bridge._window.show()
+        icon.stop()
 
-    # This loop continuously updates the tooltip text on hover
     def update_tooltip(icon):
         icon.visible = True
         while bridge.is_locked and icon.visible:
@@ -61,7 +112,6 @@ def start_system_tray(bridge):
         pystray.MenuItem("Open", on_click, default=True)
     ))
     
-    # Start the tooltip updater loop alongside the icon
     threading.Thread(target=update_tooltip, args=(icon,), daemon=True).start()
     icon.run()
 
@@ -69,32 +119,22 @@ class BoltFireBridge:
     def __init__(self):
         self.is_locked = False
         self.end_time = 0
-        self._window = None # Hidden from pywebview serialization
-
-    def close_existing_managers(self):
-        try:
-            subprocess.run(["taskkill", "/F", "/IM", "BoltFire.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["taskkill", "/F", "/IM", "CTMHelper.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
+        self._window = None
 
     def get_running_apps(self):
         try:
-            cmd = 'Get-Process | Where-Object {$_.MainWindowTitle} | Select-Object -ExpandProperty Name'
-            output = subprocess.check_output(
-                ['powershell', '-NoProfile', '-Command', cmd], 
-                text=True,
-                creationflags=subprocess.CREATE_NO_WINDOW
-            )
-            
             apps = set()
-            sys_excludes = ['explorer', 'ApplicationFrameHost', 'SystemSettings', 'ctfmon']
-            
-            for line in output.strip().split('\n'):
-                app_name = line.strip()
-                if app_name and app_name not in sys_excludes:
-                    apps.add(app_name)
-                            
+            sys_excludes = {
+                'explorer.exe', 'applicationframehost.exe', 'systemsettings.exe',
+                'ctfmon.exe', 'shellexperiencehost.exe', 'textinputhost.exe',
+                'searchhost.exe', 'startmenuexperiencehost.exe'
+            }
+            current_exe = os.path.basename(sys.executable).lower()
+
+            for _, _, exe_name in get_visible_window_processes():
+                if exe_name and exe_name not in sys_excludes and exe_name != current_exe:
+                    apps.add(exe_name[:-4] if exe_name.endswith('.exe') else exe_name)
+
             return sorted(list(apps))
         except Exception as e:
             print(f"Error fetching apps: {e}")
@@ -145,79 +185,54 @@ class BoltFireBridge:
         return {"status": "success", "message": f"Lock activated for {duration_mins} minutes!"}
 
     def _enforce_lock_loop(self, whitelist_data, block_task, block_sets, duration_mins, block_action, notify_end):
-        whitelist = [app.strip().lower() for app in whitelist_data.split(',')]
+        whitelist = {app.strip().lower() for app in whitelist_data.split(',') if app.strip()}
         
-        # Auto-allowlist the program itself (python.exe or a compiled .exe)
         current_exe = os.path.basename(sys.executable).lower()
-        if current_exe not in whitelist:
-            whitelist.append(current_exe)
+        whitelist.add(current_exe)
 
-        if block_task and "taskmgr.exe" not in whitelist:
-            pass
-        else:
-            whitelist.append("taskmgr.exe")
+        if not block_task:
+            whitelist.add("taskmgr.exe")
 
-        sys_excludes = ['explorer.exe', 'applicationframehost.exe', 'ctfmon.exe', 'searchhost.exe', 'startmenuexperiencehost.exe']
-        for exc in sys_excludes:
-            if exc not in whitelist:
-                whitelist.append(exc)
-
-        user32 = ctypes.windll.user32
+        sys_excludes = {
+            'explorer.exe', 'applicationframehost.exe', 'ctfmon.exe',
+            'searchhost.exe', 'startmenuexperiencehost.exe',
+            'shellexperiencehost.exe', 'textinputhost.exe', 'lockapp.exe'
+        }
+        whitelist.update(sys_excludes)
         
         while time.time() < self.end_time or duration_mins == -1:
             try:
-                cmd = 'Get-Process | Where-Object {$_.MainWindowTitle} | Select-Object -Property Name, Id | ConvertTo-Csv -NoTypeInformation'
-                output = subprocess.check_output(
-                    ['powershell', '-NoProfile', '-Command', cmd], 
-                    text=True,
-                    creationflags=subprocess.CREATE_NO_WINDOW
-                )
-                
-                for line in output.strip().split('\n')[1:]: 
-                    if not line: continue
-                    parts = line.replace('"', '').split(',')
-                    if len(parts) < 2: continue
-                    
-                    app_name = parts[0].strip().lower()
-                    pid = int(parts[1].strip())
-                    exe_name = f"{app_name}.exe"
-                    
+                for hwnd, pid, exe_name in get_visible_window_processes():
                     if exe_name not in whitelist:
                         if block_action == "minimize":
-                            def callback(hwnd, lParam):
-                                if user32.IsWindowVisible(hwnd):
-                                    window_pid = ctypes.c_int()
-                                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(window_pid))
-                                    if window_pid.value == pid:
-                                        user32.ShowWindow(hwnd, 6) 
-                                return True
-                            
-                            EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))
-                            user32.EnumWindows(EnumWindowsProc(callback), 0)
+                            user32.ShowWindow(hwnd, SW_MINIMIZE)
                         else:
-                            subprocess.run(
-                                ["taskkill", "/F", "/IM", exe_name], 
-                                stdout=subprocess.DEVNULL, 
-                                stderr=subprocess.DEVNULL,
-                                creationflags=subprocess.CREATE_NO_WINDOW
-                            )
-            except Exception:
-                pass
+                            h_proc = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+                            if h_proc:
+                                try:
+                                    kernel32.TerminateProcess(h_proc, 1)
+                                finally:
+                                    kernel32.CloseHandle(h_proc)
+            except Exception as e:
+                print(f"Enforce loop error: {e}")
                 
-            time.sleep(2) 
+            time.sleep(1.5) 
             
         print("Timer complete. Lock lifted.")
         self.is_locked = False
         
         if notify_end:
-            toast_ps = r"""
-            $XML = '<toast><visual><binding template="ToastText02"><text id="1">BoltFire</text><text id="2">Your block session has finished!</text></binding></visual></toast>'
-            $XmlDocument = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]::new()
-            $XmlDocument.loadXml($XML)
-            $AppId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
-            [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]::CreateToastNotifier($AppId).Show($XmlDocument)
-            """
-            subprocess.run(["powershell", "-Command", toast_ps], creationflags=subprocess.CREATE_NO_WINDOW)
+            try:
+                toast_ps = r"""
+                $XML = '<toast><visual><binding template="ToastText02"><text id="1">BoltFire</text><text id="2">Your block session has finished!</text></binding></visual></toast>'
+                $XmlDocument = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]::new()
+                $XmlDocument.loadXml($XML)
+                $AppId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+                [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]::CreateToastNotifier($AppId).Show($XmlDocument)
+                """
+                subprocess.run(["powershell", "-Command", toast_ps], creationflags=subprocess.CREATE_NO_WINDOW)
+            except Exception:
+                pass
 
 if __name__ == "__main__":
     bridge = BoltFireBridge()
@@ -237,7 +252,7 @@ if __name__ == "__main__":
         min_size=(700, 500)
     )
 
-    bridge._window = window # Assigned to the private attribute
+    bridge._window = window
 
     def on_closing():
         if bridge.is_locked:
@@ -248,5 +263,4 @@ if __name__ == "__main__":
 
     window.events.closing += on_closing
 
-    # Icon argument forces PyWebView to load it into the titlebar
     webview.start(private_mode=False, icon=get_asset_path('boltfire logo_main.ico'))
